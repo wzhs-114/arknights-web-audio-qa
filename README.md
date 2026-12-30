@@ -1,6 +1,6 @@
 # Endfield Audio Link｜《明日方舟：终末地》PC 公告音效排查与音量联动
 
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **QA 案例 EF-AUDIO-001 · Windows 11 · 2026 年 10 月 23 日**
 
@@ -79,7 +79,7 @@ flowchart TD
 
 ## 许可证
 
-本次修订中的原创工具代码、测试脚本、QA 报告、图表及采样数据的原创整理成果采用 [MIT + NO CLAUDE 许可证（MITNC-1.0）](LICENSE)。第 2 条将 Anthropic 等指定对象排除在授权范围外，分发和衍生作品也须保留该条款。
+本次修订中的原创工具代码、测试脚本、QA 报告、图表及采样数据的原创整理成果采用 [MIT 许可证](LICENSE)。
 
 第三方依赖各自适用原许可。此前按 [MIT 许可](https://github.com/wzhs-114/endfield-audio-link/blob/93cc103ac1345888676424404f0ddcb26f5c93f5/LICENSE) 分发的内容沿用原条款。
 
