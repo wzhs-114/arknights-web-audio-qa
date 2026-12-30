@@ -1,4 +1,4 @@
-"""Mirror Endfield's Windows session volume to its verified Qt audio service.
+"""Mirror each selected game's Windows session to its own Qt audio service.
 
 Only Windows Core Audio session settings are changed. No game-file writes,
 memory reads, injected code, registry changes, or automatic startup installation.
@@ -20,6 +20,11 @@ from typing import Any
 
 BASE = Path(__file__).resolve().parent
 RUNTIME = BASE / ".runtime"
+GAMES = {"endfield": "endfield.exe", "arknights": "arknights.exe"}
+
+
+def names_for(game):
+    return set(GAMES.values()) if game == "both" else {GAMES[game]}
 
 
 @dataclass(frozen=True)
@@ -49,7 +54,7 @@ def normal_path(path: str) -> str:
     return os.path.normcase(os.path.abspath(path))
 
 
-def process_roles(processes: list[Process], game_exe: str | None = None):
+def process_roles(processes: list[Process], game_exe: str | None = None, profile="endfield"):
     """Fail closed: require the observed game -> platform -> Qt audio chain.
 
     A role is (game PID, game creation time, 'game' or 'web'). Creation times
@@ -57,9 +62,9 @@ def process_roles(processes: list[Process], game_exe: str | None = None):
     """
     roles = {}
     for game in processes:
-        if game.name.lower() != "endfield.exe" or not game.exe:
+        if game.name.lower() not in names_for(profile) or not game.exe:
             continue
-        if Path(game.exe).name.lower() != "endfield.exe":
+        if Path(game.exe).name.lower() != game.name.lower():
             continue
         if game_exe and normal_path(game.exe) != normal_path(game_exe):
             continue
@@ -92,6 +97,8 @@ class Session:
     role: str
     active: bool
     control: Any
+    profile: str = "endfield"
+    meter: Any = None
 
     def read(self) -> Level:
         return Level(float(self.control.GetMasterVolume()), bool(self.control.GetMute()))
@@ -105,12 +112,12 @@ class Session:
         self.control.SetMute(int(level.muted), None)
 
     def describe(self):
-        return {"key": self.key, "device": self.device, "device_name": self.device_name,
+        return {"profile": self.profile, "key": self.key, "device": self.device, "device_name": self.device_name,
                 "pid": self.pid, "created": self.created, "group": list(self.group), "role": self.role}
 
 
 def choose_source(target: Session, sessions: list[Session]) -> Session | None:
-    sources = [s for s in sessions if s.role == "game" and s.group == target.group]
+    sources = [s for s in sessions if s.role == "game" and s.group == target.group and s.profile == target.profile]
     local = [s for s in sources if s.device == target.device]
     candidates = local or sources
     if len(candidates) == 1:
@@ -194,16 +201,22 @@ class Linker:
                 continue
             self.sync(target, source.read())
 
-    def restore(self, sessions: list[Session]):
+    def restore(self, sessions: list[Session], *, profile="both", owned_only=False):
         results = []
         live = {s.key: s for s in sessions if s.role == "web"}
         for key, record in self.journal.entries.items():
+            if owned_only and key not in self.owned:
+                continue
+            if profile != "both" and record.get("profile", "endfield") != profile:
+                continue
             if record.get("status") == "restored":
                 continue
             target = live.get(key)
             outcome = {"pid": record["pid"], "key": key}
             try:
-                if target is None or target.created != record["created"]:
+                if (target is None or target.created != record["created"]
+                        or target.profile != record.get("profile", "endfield")
+                        or target.pid != record["pid"] or list(target.group) != record["group"]):
                     outcome["result"] = "session_gone_or_identity_changed"
                 else:
                     current = target.read()
@@ -229,8 +242,15 @@ class Linker:
         return results
 
 
+def single_owner(ctl, pid):
+    import ctypes
+    raw_pid = ctypes.c_ulong()
+    method = getattr(ctl, "_IAudioSessionControl2__com_GetProcessId", None)
+    return bool(method and method(ctypes.byref(raw_pid)) == 0 and raw_pid.value == pid)
+
+
 class WindowsBackend:
-    def __init__(self, game_exe=None):
+    def __init__(self, game_exe=None, profile="endfield", metering=False):
         if sys.platform != "win32":
             raise RuntimeError("This tool requires Windows")
         # Select MTA before importing comtypes; polling needs no UI message loop.
@@ -241,6 +261,11 @@ class WindowsBackend:
         self.psutil, self.audio = psutil, AudioUtilities
         self.ctl_type, self.session_type = IAudioSessionControl2, AudioSession
         self.game_exe = game_exe
+        self.profile = profile
+        self.meter_type = None
+        if metering:
+            from pycaw.api.endpointvolume import IAudioMeterInformation
+            self.meter_type = IAudioMeterInformation
         self.roles = {}
         self.processes = {}
         self.sessions = []
@@ -252,15 +277,15 @@ class WindowsBackend:
         self.last_errors = []
         processes = []
         for p in self.psutil.process_iter(["pid", "ppid", "name"]):
-            if (p.info["name"] or "").lower() not in {
-                    "endfield.exe", "platformprocess.exe", "qtwebengineprocess.exe"}:
+            if (p.info["name"] or "").lower() not in names_for(self.profile) | {
+                    "platformprocess.exe", "qtwebengineprocess.exe"}:
                 continue
             try:
                 args = tuple(p.cmdline()) if p.info["name"].lower() == "qtwebengineprocess.exe" else ()
                 processes.append(Process(p.pid, p.ppid(), p.name(), p.exe(), p.create_time(), args))
             except (self.psutil.AccessDenied, self.psutil.NoSuchProcess) as exc:
                 self.last_errors.append(f"Cannot verify process {p.pid}: {type(exc).__name__}")
-        self.roles = process_roles(processes, self.game_exe)
+        self.roles = process_roles(processes, self.game_exe, self.profile)
         self.processes = {p.pid: p for p in processes}
         # Refuse to write logs/state underneath any detected game directory.
         for p in processes:
@@ -281,17 +306,31 @@ class WindowsBackend:
                     pid = audio.ProcessId
                     if pid not in self.roles or audio.State == 2:
                         continue
+                    # pycaw's out-only wrapper discards AUDCLNT_S_NO_SINGLE_PROCESS.
+                    # Only S_OK permits attributing a session to one process.
+                    if not single_owner(ctl, pid):
+                        self.last_errors.append(f"Shared or unverified session: {pid}")
+                        continue
                     process = self.processes[pid]
                     # Recheck PID lifetime before accepting a newly enumerated handle.
                     live = self.psutil.Process(pid)
                     if live.create_time() != process.created:
                         continue
                     game_pid, game_created, role = self.roles[pid]
+                    owner = self.processes[game_pid].name.lower()
+                    profile = next(key for key, name in GAMES.items() if owner == name)
+                    meter = None
+                    if self.meter_type:
+                        try:
+                            meter = ctl.QueryInterface(self.meter_type)
+                        except Exception:
+                            self.last_errors.append(f"No meter for PID {pid}")
                     sessions.append(Session(
                         key=device.id + "|" + audio.InstanceIdentifier,
                         device=device.id, device_name=device.FriendlyName,
                         pid=pid, created=process.created, group=(game_pid, game_created),
-                        role=role, active=audio.State == 1, control=audio.SimpleAudioVolume))
+                        role=role, active=audio.State == 1, control=audio.SimpleAudioVolume,
+                        profile=profile, meter=meter))
             except Exception as exc:
                 self.last_errors.append(f"Device {device.FriendlyName}: {type(exc).__name__}: {exc}")
                 self.last_device_scan = -100
@@ -299,7 +338,7 @@ class WindowsBackend:
         return sessions
 
     def snapshot(self):
-        sessions = self.scan()
+        sessions = discover(self)
         return {"time": datetime.now().astimezone().isoformat(),
                 "processes": [{"pid": p.pid, "ppid": p.ppid, "name": p.name, "exe": p.exe,
                                "created": p.created, "role": self.roles[p.pid][2]}
@@ -348,35 +387,84 @@ def positive(value):
     return number
 
 
+def guarded_tick(linker, sessions, pair):
+    selected = [s for s in sessions if s.describe() == pair.get(s.role)]
+    if len(selected) != 2 or {s.role for s in selected} != {"game", "web"}:
+        raise RuntimeError("Live fixture changed")
+    linker.tick(selected)
+
+
+def restore_code(results):
+    if any(r["result"] == "error" for r in results):
+        return 1
+    if not results:
+        return 2
+    return 3 if any(r["result"] != "restored" for r in results) else 0
+
+
+def discover(backend, attempts=3, delay=time.sleep):
+    for i in range(attempts):
+        try:
+            return backend.scan()
+        except (OSError, TimeoutError) as exc:
+            if i == attempts - 1:
+                raise
+            logging.getLogger("audio_link").warning("正在重试音频扫描 (%s)", type(exc).__name__)
+            delay(0.25 * (i + 1))
+
+
+def inventory_state(sessions):
+    games = [s for s in sessions if s.role == "game"]
+    webs = [s for s in sessions if s.role == "web"]
+    if not games:
+        return "等待游戏主会话"
+    if not webs:
+        return "等待网页会话"
+    if any(choose_source(w, sessions) is None for w in webs):
+        return "部分来源缺失或歧义，跳过相应目标"
+    return "已匹配"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--status", action="store_true", help="Print verified sessions without changing audio")
     mode.add_argument("--once", action="store_true", help="Synchronize once and leave the result in place")
     mode.add_argument("--restore", action="store_true", help="Restore live targets from the saved journal")
-    parser.add_argument("--game-exe", help="Optional exact Endfield.exe path to restrict matching")
+    parser.add_argument("--game", choices=[*GAMES, "both"], default="endfield")
+    parser.add_argument("--game-exe", help="Restrict to an exact executable path in the selected game(s)")
     parser.add_argument("--interval", type=positive, default=0.25, help="Level polling interval, default .25 seconds")
-    parser.add_argument("--scan-interval", type=positive, default=2.0, help="Session discovery interval, default 2 seconds")
+    parser.add_argument("--scan-interval", type=positive, default=0.5, help="Session discovery interval, default 0.5 seconds")
+    parser.add_argument("--test-pair", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--duration", type=positive, help="Stop after this many seconds (diagnostic use)")
     parser.add_argument("--leave-on-exit", action="store_true", help="Leave linked levels in place when monitoring ends")
     args = parser.parse_args(argv)
     if args.game_exe and not Path(args.game_exe).is_file():
         parser.error("--game-exe must point to an existing executable")
-    backend = WindowsBackend(args.game_exe)
+    if args.game_exe and Path(args.game_exe).name.lower() not in names_for(args.game):
+        parser.error("Executable must match --game")
+    backend = WindowsBackend(args.game_exe, args.game)
+    pair = None
+    if args.test_pair:
+        if args.once or args.restore or args.leave_on_exit or not args.duration:
+            parser.error("Test pair requires a timed, restoring monitor")
+        pair = json.loads(args.test_pair.read_text(encoding="utf8"))
+        if not isinstance(pair, dict) or set(pair) != {"game", "web"}:
+            parser.error("Invalid test pair")
     if args.status:
         print(json.dumps(backend.snapshot(), ensure_ascii=False, indent=2))
         return 0
     # Validate placement before creating any project-local runtime files.
-    sessions = backend.scan()
+    sessions = discover(backend)
     with SingleInstance():
         logger = make_logger()
-        journal = Journal(RUNTIME / "restore.json")
+        journal = Journal(args.test_pair.parent / "test-web.json" if pair else RUNTIME / "restore.json")
         linker = Linker(journal, logger)
         if args.restore:
-            results = linker.restore(sessions)
+            results = linker.restore(sessions, profile=args.game)
             print(json.dumps(results, ensure_ascii=False, indent=2))
-            return 1 if any(x["result"] == "error" for x in results) else 0
-        logger.info("START source=Windows Endfield session; in-game slider is not read; Ctrl+C restores targets")
+            return restore_code(results)
+        logger.info("START game=%s source=Windows session; in-game slider is not read; Ctrl+C restores targets", args.game)
         if args.once:
             linker.tick(sessions)
             targets = [s for s in sessions if s.role == "web"]
@@ -387,6 +475,7 @@ def main(argv=None):
         next_scan = start + args.scan_interval
         previous_inventory = None
         failed = False
+        partial = False
         try:
             while args.duration is None or time.monotonic() - start < args.duration:
                 if time.monotonic() >= next_scan:
@@ -396,17 +485,27 @@ def main(argv=None):
                         sessions = []
                         logger.exception("Discovery temporarily failed; waiting before retry")
                     next_scan = time.monotonic() + args.scan_interval
-                inventory = tuple(sorted((s.key, s.role) for s in sessions))
+                inventory = (tuple(sorted((s.key, s.role, s.active) for s in sessions)), tuple(backend.last_errors))
                 if inventory != previous_inventory:
-                    logger.info("DISCOVER game_sessions=%s web_sessions=%s eligible_web=%s warnings=%s",
-                                sum(s.role == "game" for s in sessions), sum(s.role == "web" for s in sessions),
+                    logger.info("DISCOVER state=%s game_sessions=%s web_sessions=%s eligible_web=%s warnings=%s",
+                                inventory_state(sessions), sum(s.role == "game" for s in sessions), sum(s.role == "web" for s in sessions),
                                 sum(s.role == "web" and choose_source(s, sessions) is not None for s in sessions),
                                 backend.last_errors)
                     previous_inventory = inventory
+                if pair and (not sessions or any(s.describe() not in pair.values() for s in sessions)):
+                    failed = True
+                    logger.error("Fixture no longer unique; stopping")
+                    break
                 try:
-                    linker.tick(sessions)
+                    if pair:
+                        guarded_tick(linker, sessions, pair)
+                    else:
+                        linker.tick(sessions)
                 except Exception:
                     logger.exception("Session synchronization failed; rediscovering")
+                    if pair:
+                        failed = True
+                        break
                     sessions = []
                     next_scan = 0
                 time.sleep(args.interval)
@@ -418,14 +517,15 @@ def main(argv=None):
         finally:
             if not args.leave_on_exit:
                 try:
-                    results = linker.restore(backend.scan())
+                    results = linker.restore(discover(backend), profile=args.game, owned_only=True)
+                    partial = restore_code(results) == 3
                     if any(x["result"] == "error" for x in results):
                         failed = True
                 except Exception:
                     failed = True
                     logger.exception("Automatic restore failed; use --restore after resolving the error")
             logger.info("STOP writes=%s restore=%s", linker.changes, not args.leave_on_exit)
-        return int(failed)
+        return 1 if failed else 3 if partial else 0
 
 
 if __name__ == "__main__":
