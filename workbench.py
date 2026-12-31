@@ -15,6 +15,8 @@ from qa.runner import run
 BG, PANEL, FIELD, INK, DIM = "#111820", "#1b252f", "#263441", "#eef3f5", "#adbecb"
 GOLD, BLUE, GREEN = "#f5c65b", "#71d2ef", "#94dbb2"
 
+ACTIONS = ((6, "阶段", "next"), (7, "有声", "heard"), (8, "无声", "silent"), (9, "停止并恢复", "stop"))
+
 
 def label(parent, text, size=10, color=INK, bold=False, **kw):
     return tk.Label(parent, text=text, font=("Microsoft YaHei UI", size, "bold" if bold else "normal"),
@@ -107,12 +109,12 @@ class App:
         self.case = field("本轮用例", 0, 1, CASES["arknights"], 30)
         self.mode = field("工作模式", 0, 2, list(MODES.values()), 18)
         self.duration = field("最长时长（秒）", 2, 0, [120, 30, 60, 300, 600, 1800], 14)
-        self.slider = field("游戏内总音量 · 按实际设置填写", 2, 1,
-                            ["待确认", "正常", "0", "低档", "中档", "过程变化，见录像"], 26)
+        self.slider = field("游戏内音量 · 按实际设置填写", 2, 1,
+                            ["待确认", "正常", "0", "关闭音乐", "低档", "中档", "过程变化，见录像"], 26)
         self.cap = field("自动档位上限", 2, 2, ["5%", "10%", "15%"], 18)
         row = tk.Frame(grid, bg=PANEL)
         row.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(5, 1))
-        self.demo, self.obs, self.keys = tk.BooleanVar(), tk.BooleanVar(), tk.BooleanVar(value=True)
+        self.demo, self.obs, self.keys = tk.BooleanVar(), tk.BooleanVar(), tk.BooleanVar()
         for title, flag in [("OBS 联录", self.obs), ("全局快捷键", self.keys), ("离线模拟", self.demo)]:
             chk = tk.Checkbutton(row, text=title, variable=flag, command=self.changed, bg=PANEL,
                                  fg=INK, selectcolor=BG, activeforeground=GOLD, activebackground=PANEL,
@@ -141,15 +143,15 @@ class App:
         self.start_btn = button(row, "开始本轮", self.start, True)
         self.start_btn.pack(side="left", padx=(0, 7))
         self.actions = []
-        for title, cmd in [("F6  阶段", "next"), ("F7  有声", "heard"), ("F8  无声", "silent"),
-                           ("F9  停止并恢复", "stop")]:
+        for key, title, cmd in ACTIONS:
             b = button(row, title, lambda c=cmd: self.commands.put(c))
+            b.configure(width=12 if key == 9 else 7)
             self.actions.append(b)
             b.pack(side="left", padx=(0, 7))
             b.configure(state="disabled")
         self.open_btn = button(row, "查看记录", self.open_folder)
         self.open_btn.pack(side="right")
-        label(wrap, "组合键需同时按 Ctrl + Alt    /    失焦仍采样，改音量需游戏前台    /    峰值不代表实际听感",
+        label(wrap, "启用快捷键后需同时按 Ctrl + Alt    /    改音量需游戏前台    /    峰值不代表实际听感",
               9, DIM).pack(fill="x", pady=(10, 0))
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.after(80, self.pump)
@@ -166,8 +168,19 @@ class App:
             self.progress.configure(text="00:00     ·     尚未采样")
             self.status.configure(text="就绪 · 先做一段短录，回放核实主页与网页声音。")
         mode = self.operation()
-        self.hint.configure(text=HINTS[mode])
         simulated = self.demo.get()
+        keys_enabled = self.keys.get() and not simulated
+        for action, (key, caption, _) in zip(self.actions, ACTIONS):
+            action.configure(text=f"F{key}  {caption}" if keys_enabled else caption)
+        hint = HINTS[mode]
+        if not keys_enabled:
+            if simulated:
+                hint = "离线模拟 · 用下方按钮标记听感或切换阶段，停止时结束模拟。"
+            elif mode in WRITE_MODES:
+                hint = "本模式会更改音量，请勾选「全局快捷键」并核对操作对象。"
+            else:
+                hint = "未启用快捷键 · 可连续录制，听感可在结束后补充。点击「停止并恢复」收尾。"
+        self.hint.configure(text=hint)
         self.note.configure(text="不连接音频设备、OBS 或快捷键" if simulated else "游戏前台稳定 3 秒后启动")
         self.badge.configure(text="离线模拟" if simulated else
                              ("将改变应用音量" if mode in WRITE_MODES else "只读会话"),

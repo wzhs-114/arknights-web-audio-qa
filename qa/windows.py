@@ -51,7 +51,7 @@ def shortcuts():
     try:
         for key in keys:
             if not u.RegisterHotKey(None, key, 0x4003, 0x6F + key):
-                raise RuntimeError(f"Ctrl + Alt + F{key} 已被占用，可关闭快捷键改用面板")
+                raise RuntimeError(f"Ctrl + Alt + F{key} 注册失败，只读采集可取消全局快捷键，干预请先解决冲突")
             installed.append(key)
         yield poll
     finally:

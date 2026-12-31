@@ -51,6 +51,8 @@ def cfg_preflight(settings):
 
 def run(settings, commands, update, root=None):
     demo, mode = settings["demo"], settings["mode"]
+    if not demo and mode in WRITE_MODES and not settings.get("keys"):
+        raise ValueError("实机干预需要全局快捷键")
     folder = new_run(root or RUNTIME / ("demo" if demo else "runs"), settings["case"])
     log = Evidence(folder, settings)
     update("folder", folder)
@@ -60,7 +62,7 @@ def run(settings, commands, update, root=None):
     try:
         with (nullcontext() if demo else com_apartment()), (
                 nullcontext() if demo or mode == "watch" else SingleInstance()), (
-                shortcuts() if settings["keys"] and not demo else nullcontext(lambda: None)) as poll, (
+                shortcuts() if settings.get("keys", False) and not demo else nullcontext(lambda: None)) as poll, (
                 nullcontext() if demo else Scanner(settings["game"])) as scanner:
             if mode in WRITE_MODES:
                 trial = Trial(folder, mode, settings["game"], log.event, settings["cap"])
@@ -79,7 +81,7 @@ def run(settings, commands, update, root=None):
                         log.warn("恢复失败，请核对本轮记录 " + str(exc))
                         state = "interrupted"
                 if trial and not trial.source:
-                    log.warn("尚未按 F6 启动对照")
+                    log.warn("尚未启动对照")
                 if trial and mode == "auto" and trial.stage < len(trial.levels):
                     log.warn("自动序列未完成")
                 if trial and mode != "auto" and trial.stage < 2:
@@ -176,7 +178,10 @@ def record_loop(cfg, commands, update, log, trial, scanner, poll, rows, video):
                 save(log.folder / "recording.json", video.data)
             started = time.monotonic()
             log.event("阶段", "开始采样")
-            info = "先记录基准，F6 开始干预" if trial else "采样中 · F6 标记，F9 收尾"
+            if cfg.get("keys", False) and not demo:
+                info = "先记录基准，F6 开始干预" if trial else "采样中 · F6 标记，F9 收尾"
+            else:
+                info = "采样中 · 可用面板标记，结束时点击「停止并恢复」"
             if not demo:
                 while True:
                     pending = poll()
@@ -215,7 +220,8 @@ def record_loop(cfg, commands, update, log, trial, scanner, poll, rows, video):
                         trial.next_time = None
                         auto_end = t + 2
                 else:
-                    info = "已静音 · F6 恢复" if step == "muted" else "已恢复 · 复核听感后 F9 收尾"
+                    restore, stop = ("点击「阶段」", "点击「停止并恢复」") if demo else ("F6", "F9")
+                    info = f"已静音 · {restore}恢复" if step == "muted" else f"已恢复 · 复核听感后 {stop}收尾"
         if info != last_info:
             update("status", info)
             last_info = info

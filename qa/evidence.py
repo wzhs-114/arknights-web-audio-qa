@@ -132,12 +132,12 @@ class Evidence:
                       demo=self.config.get("demo", False), mode=self.config.get("mode"),
                       max_gap_s=round(self.max_gap, 6), gaps=self.pauses, sessions=self.summary,
                       checks=checks, recovery=restoration, warnings=sorted(self.flags),
-                      hearing="仅本人标记，需核对画面", finished=datetime.now().astimezone().isoformat())
+                      hearing="听感以本人确认为准，允许录后补充", finished=datetime.now().astimezone().isoformat())
         save(self.folder / "recording.json", recording)
         save(self.folder / "result.json", result)
         prefix = "离线模拟 · " if self.config.get("demo") else ""
         rows = ["# " + prefix + self.config["case"] + " · " + state, "",
-                "游戏内总音量为本人填报，须结合画面确认。峰值反映信号，听感由本人判断。",
+                "游戏内音量条件为本人填报，须结合画面确认。峰值反映信号，听感由本人判断。",
                 "图中每列为 100 ms 峰值最大值。空白为缺测，底线为有采样但无明显信号。",
                 "", "![两路峰值](timeline.svg)", "", "## 记录", ""]
         for idx, d in self.summary.items():

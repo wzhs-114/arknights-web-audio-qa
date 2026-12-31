@@ -272,6 +272,14 @@ class Cases(unittest.TestCase):
         self.assertEqual(monitored, [(Level(.05, False), Level(.12, False))])
         self.assertEqual([self.qt.read(), other[1].read()], [Level(.8, False)] * 2)
 
+    def test_live_interventions_reject_missing_or_disabled_shortcuts(self):
+        for mode in ("main", "web", "auto"):
+            for kwargs in ({}, {"keys": False}):
+                with self.subTest(mode=mode, kwargs=kwargs):
+                    cfg = {"mode": mode, "demo": False, **kwargs}
+                    with self.assertRaisesRegex(ValueError, "快捷键"):
+                        run(cfg, queue.Queue(), Mock(), root=self.folder)
+
     def test_watch_stays_read_only_through_focus_changes(self):
         from qa.windows import snapshot
         from qa.runner import record_loop
@@ -297,7 +305,14 @@ class Cases(unittest.TestCase):
                 "qa.runner.time.monotonic", side_effect=lambda:clock[0]), patch("qa.runner.time.sleep"):
             def poll():
                 return "stop" if clock[0] >= start+6 else None
-            record_loop(settings, queue.Queue(), lambda *a:None,log,None,sc,poll,[],None)
-        log.finish("saved", [], [], {})
+            updates = []
+            try:
+                record_loop(settings, queue.Queue(), lambda k, v: updates.append((k, v)),
+                            log, None, sc, poll, [], None)
+            finally:
+                log.finish("saved", [], [], {})
+        labels = [v for k, v in updates if k == "status"]
+        self.assertTrue(any("面板" in msg for msg in labels))
+        self.assertFalse(any("F9" in msg for msg in labels))
         self.assertEqual([x[2] for x in log.actions if x[1]=="前台"],["platform","other","platform"])
         self.assertEqual(self.qt.read(), Level(.8, False))
